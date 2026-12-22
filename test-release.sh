@@ -16,6 +16,8 @@ gh() {
         '{id:42,tag_name:$tag,draft:false,immutable:true,prerelease:$candidate,
           assets:[{name:$name,digest:("sha256:"+$hash)}]}' | jq "${CHANGE:-.}" ;;
     "api repos/n624-dev/latex-renderer/git/ref/tags/$RELEASE_TAG")
+      jq -n --arg sha "$SOURCE_COMMIT" '{type:"tag",sha:$sha}' ;;
+    "api repos/n624-dev/latex-renderer/git/tags/$SOURCE_COMMIT")
       jq -n --arg sha "${RESOLVED:-$SOURCE_COMMIT}" '{type:"commit",sha:$sha}' ;;
     "release download")
       printf archive > "$RUNNER_TEMP/$ARCHIVE" ;;
@@ -38,7 +40,13 @@ bash verify-release.sh select
 if bash verify-release.sh confirm; then exit 1; fi
 workflow=.github/workflows/publish-apt.yml
 grep -Fq "if: \${{ !inputs.verify_only }}" "$workflow"
-grep -Fq 'needs: sign' "$workflow"
+grep -Fq 'needs: [release, prepare, sign]' "$workflow"
 grep -Fq 'needs: [release, sign, publish]' "$workflow"
 test "$(grep -c 'secrets.APT_SIGNING_KEY' "$workflow")" = 1
 if grep -E 'uses: ' "$workflow" | grep -Ev '@[0-9a-f]{40} '; then exit 1; fi
+sign=$(sed -n '/^  sign:/,/^  publish:/p' "$workflow")
+if grep -Eq 'latex-renderer-source|repository: n624-dev/latex-renderer|node ' <<<"$sign"; then exit 1; fi
+[[ "$sign" == *'digest-mismatch: error'*'python3 -I validate.py'*'verify-release.sh confirm'*'bash sign.sh'* ]]
+grep -Fq 'python3 -I previous.py check' "$workflow"
+grep -Fq "test \"\$SIGNED_ATTEMPT\" = \"\$GITHUB_RUN_ATTEMPT\"" "$workflow"
+python3 -B test-previous.py
