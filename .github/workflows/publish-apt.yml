@@ -7,6 +7,10 @@ on:
         description: Published immutable LaTeX Renderer tag
         type: string
         required: true
+      recovery:
+        description: Allow publication of an older Stable pair for recovery
+        type: boolean
+        default: false
       verify_only:
         description: Verify build and installation of an RC without signing or publishing
         type: boolean
@@ -23,38 +27,80 @@ jobs:
   release:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      attestations: read
     outputs:
+      id: ${{ steps.verify.outputs.id }}
+      archive: ${{ steps.verify.outputs.archive }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+      tools: ${{ steps.policy.outputs.tools }}
+      managed: ${{ steps.policy.outputs.managed }}
       tag: ${{ steps.verify.outputs.tag }}
       commit: ${{ steps.verify.outputs.commit }}
     steps:
-      - name: Verify latest immutable Stable release and source
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Verify the explicit immutable release and source
         id: verify
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
           VERIFY_ONLY: ${{ inputs.verify_only }}
+        run: bash verify-release.sh select
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: n624-dev/latex-renderer
+          ref: ${{ steps.verify.outputs.commit }}
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "26.13.0"
+          package-manager-cache: false
+      - name: Select the verified release tools
+        id: select
+        env:
+          SOURCE_COMMIT: ${{ steps.verify.outputs.commit }}
+          HISTORICAL_TOOLS: ${{ vars.APT_RECOVERY_TOOLS_COMMIT }}
         run: |
           set -euo pipefail
-          repo=n624-dev/latex-renderer
-          if [ "$VERIFY_ONLY" = true ]; then
-            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$ ]]
-            endpoint="tags/$RELEASE_TAG"
-          else
-            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-            endpoint=latest
+          test "$(git -C source rev-parse HEAD)" = "$SOURCE_COMMIT"
+          if test ! -f source/deploy/apt/consumer.mjs; then
+            [[ "$HISTORICAL_TOOLS" =~ ^[0-9a-f]{40}$ ]]
+            echo "historical=$HISTORICAL_TOOLS" >> "$GITHUB_OUTPUT"
           fi
-          gh api "repos/$repo/releases/$endpoint" |
-            jq -e --arg tag "$RELEASE_TAG" --argjson candidate "$VERIFY_ONLY" \
-              '.tag_name == $tag and .immutable and (.draft == false) and (.prerelease == $candidate)'
-          commit=$(gh api "repos/$repo/commits/$RELEASE_TAG" --jq .sha)
-          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
-          asset="latex-renderer-server-${RELEASE_TAG#v}.tar.gz"
-          gh release download "$RELEASE_TAG" --repo "$repo" --pattern "$asset" --dir "$RUNNER_TEMP"
-          gh attestation verify "$RUNNER_TEMP/$asset" --repo "$repo" \
-            --signer-workflow "$repo/.github/workflows/server-release.yml" \
-            --source-ref "refs/tags/$RELEASE_TAG" --source-digest "$commit" \
-            --predicate-type https://slsa.dev/provenance/v1 --deny-self-hosted-runners
-          printf 'tag=%s\ncommit=%s\n' "$RELEASE_TAG" "$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: steps.select.outputs.historical != ''
+        with:
+          repository: n624-dev/latex-renderer
+          ref: ${{ steps.select.outputs.historical }}
+          path: historical
+          persist-credentials: false
+      - name: Require the published archive name
+        id: policy
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          ARCHIVE: ${{ steps.verify.outputs.archive }}
+          HISTORICAL: ${{ steps.select.outputs.historical }}
+          SOURCE_COMMIT: ${{ steps.verify.outputs.commit }}
+          RECOVERY: ${{ inputs.recovery }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE' >> "$GITHUB_OUTPUT"
+          const { HISTORICAL, ARCHIVE, RELEASE_TAG, SOURCE_COMMIT, RECOVERY, VERIFY_ONLY } = process.env;
+          const tools = HISTORICAL ? "historical" : "source";
+          const { managedRelease, serverArchive } = await import("./" + tools + "/deploy/scripts/release-build-policy.mjs");
+          const version = RELEASE_TAG.slice(1);
+          const managed = managedRelease(version);
+          if (ARCHIVE !== serverArchive(version) || (HISTORICAL && managed)) process.exit(65);
+          if (!managed && RECOVERY !== "true" && VERIFY_ONLY !== "true") process.exit(65);
+          console.log("managed=" + managed);
+          console.log("tools=" + (HISTORICAL || SOURCE_COMMIT));
+          NODE
 
   build:
     needs: release
@@ -79,10 +125,12 @@ jobs:
           node-version: "26.13.0"
       - name: Build and install the client package
         env:
+          MANAGED: ${{ needs.release.outputs.managed }}
           ARCHITECTURE: ${{ matrix.arch }}
           RELEASE_TAG: ${{ needs.release.outputs.tag }}
         run: |
           set -euo pipefail
+          test "$(dpkg --print-architecture)" = "$ARCHITECTURE"
           test "v$(node -p 'require("./package.json").version')" = "$RELEASE_TAG"
           corepack enable
           pnpm install --frozen-lockfile
@@ -102,6 +150,13 @@ jobs:
           test "$(/usr/bin/n624-latex --version)" = "${RELEASE_TAG#v}"
           test "$(/usr/bin/latex-render --version)" = "${RELEASE_TAG#v}"
           /usr/bin/n624-latex admin update status --help
+          if [ "$MANAGED" = true ]; then
+            status=0
+            usage=$(/usr/bin/n624-latex server --help 2>&1) || status=$?
+            test "$status" = 64
+            grep -Fw update-preflight <<<"$usage"
+            grep -Fw updater-bootstrap <<<"$usage"
+          fi
           if [ "$version" = "$package_version" ]; then
             sudo /usr/bin/n624-latex server setup --plan
           else
@@ -109,27 +164,39 @@ jobs:
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
+          overwrite: true
           name: latex-renderer-apt-${{ matrix.arch }}
           path: packages-out/*.deb
           if-no-files-found: error
           retention-days: 3
           compression-level: 0
 
-  sign:
+  prepare:
     needs: [release, build]
     if: ${{ !inputs.verify_only }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    environment: latex-renderer-signing
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: read
+      actions: read
+    outputs:
+      version: ${{ steps.previous.outputs.version }}
+      hash: ${{ steps.previous.outputs.digest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-          path: site-source
+      - id: previous
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I previous.py >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: n624-dev/latex-renderer
-          ref: ${{ needs.release.outputs.commit }}
+          ref: ${{ needs.release.outputs.tools }}
           persist-credentials: false
           path: latex-renderer-source
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
@@ -141,46 +208,167 @@ jobs:
           merge-multiple: true
           path: packages-out
           digest-mismatch: error
-      - name: Sign and verify the LaTeX Renderer repository
+      - name: Retain the preceding signed package pair
+        env:
+          N624_APT_FINGERPRINT: ${{ vars.APT_PREDECESSOR_FINGERPRINT || vars.APT_SIGNING_FINGERPRINT }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          RECOVERY: ${{ inputs.recovery }}
+          PREVIOUS_VERSION: ${{ steps.previous.outputs.version }}
+          PREVIOUS_HASH: ${{ steps.previous.outputs.digest }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y apt-utils
+          test "$(find packages-out -type f | wc -l)" = 2
+          for arch in amd64 arm64; do
+            test -f "packages-out/n624-latex_${RELEASE_TAG#v}_$arch.deb"
+          done
+          node latex-renderer-source/deploy/apt/consumer.mjs retain packages-out
+          node latex-renderer-source/deploy/apt/build-repository.mjs packages-out prepared
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unsigned-${{ github.run_attempt }}
+          path: prepared
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
+
+  sign:
+    needs: [release, prepare]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: latex-renderer-signing
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      inrelease: ${{ steps.sign.outputs.inrelease }}
+      attempt: ${{ steps.sign.outputs.attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check the prepared artifact digest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.prepare.outputs.artifact }}
+          DIGEST: ${{ needs.prepare.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT" =~ ^[0-9]+$ && "$DIGEST" =~ ^[a-f0-9]{64}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT" |
+            jq -e --arg hash "sha256:$DIGEST" --arg run "$GITHUB_RUN_ID" \
+              '.digest == $hash and (.workflow_run.id | tostring) == $run'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.prepare.outputs.artifact }}
+          merge-multiple: true
+          path: apt-site/latex-renderer
+          digest-mismatch: error
+      - name: Validate the unsigned repository
+        env:
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          PREVIOUS_VERSION: ${{ needs.prepare.outputs.version }}
+          RECOVERY: ${{ inputs.recovery }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y apt-utils
+          cp index.html apt-site/
+          python3 -I validate.py apt-site/latex-renderer
+      - name: Confirm the same immutable Stable release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          RELEASE_ID: ${{ needs.release.outputs.id }}
+          SOURCE_COMMIT: ${{ needs.release.outputs.commit }}
+          ARCHIVE: ${{ needs.release.outputs.archive }}
+          ARCHIVE_SHA256: ${{ needs.release.outputs.sha256 }}
+          VERIFY_ONLY: 'false'
+        run: bash verify-release.sh confirm
+      - name: Sign and verify the LaTeX Renderer repository
+        id: sign
+        env:
           N624_APT_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
           APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
-        run: |
-          set -euo pipefail
-          gh api repos/n624-dev/latex-renderer/releases/latest |
-            jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag and .immutable and (.draft == false) and (.prerelease == false)'
-          sudo apt-get update
-          sudo apt-get install --no-install-recommends -y apt-utils
-          test -n "$APT_SIGNING_KEY" && test -n "$N624_APT_FINGERPRINT"
-          export GNUPGHOME
-          GNUPGHOME=$(mktemp -d)
-          trap 'gpgconf --kill gpg-agent; rm -r -- "$GNUPGHOME"' EXIT
-          chmod 0700 "$GNUPGHOME"
-          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
-          unset APT_SIGNING_KEY
-          mkdir apt-site
-          cp site-source/index.html apt-site/
-          node latex-renderer-source/deploy/apt/build-repository.mjs \
-            packages-out apt-site/latex-renderer https://apt.n624.jp/latex-renderer
-          gpg --batch --export "$N624_APT_FINGERPRINT" > "$GNUPGHOME/public.gpg"
-          gpgv --keyring "$GNUPGHOME/public.gpg" apt-site/latex-renderer/dists/stable/InRelease
-          test -z "$(find apt-site \( -type l -o \( -type f -links +1 \) \) -print -quit)"
+        run: bash sign.sh apt-site/latex-renderer
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: apt-site
+          name: github-pages-${{ github.run_attempt }}
 
   publish:
-    needs: sign
+    name: publish ${{ needs.release.outputs.tag }} ${{ needs.sign.outputs.inrelease }}
+    needs: [release, prepare, sign]
+    outputs:
+      published: ${{ steps.time.outputs.published }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 25
     permissions:
+      contents: read
+      deployments: read
+      actions: read
       pages: write
       id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Require a current signing and version check before deployment
+        env:
+          SIGNED_ATTEMPT: ${{ needs.sign.outputs.attempt }}
+          PREVIOUS_VERSION: ${{ needs.prepare.outputs.version }}
+          PREVIOUS_HASH: ${{ needs.prepare.outputs.hash }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$SIGNED_ATTEMPT" = "$GITHUB_RUN_ATTEMPT"
+          python3 -I previous.py check
       - uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
         id: deployment
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}
+      - id: time
+        run: echo "published=$(date -u +%FT%TZ)" >> "$GITHUB_OUTPUT"
+
+  evidence:
+    needs: [release, sign, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: n624-dev/latex-renderer
+          ref: ${{ needs.release.outputs.tools }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "26.13.0"
+          package-manager-cache: false
+      - name: Verify the published packages with APT
+        env:
+          N624_APT_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+          RELEASE_TAG: ${{ needs.release.outputs.tag }}
+          RELEASE_ID: ${{ needs.release.outputs.id }}
+          SOURCE_COMMIT: ${{ needs.release.outputs.commit }}
+          ARCHIVE_SHA256: ${{ needs.release.outputs.sha256 }}
+          INRELEASE_SHA256: ${{ needs.sign.outputs.inrelease }}
+          PUBLISHED_AT: ${{ needs.publish.outputs.published }}
+        run: node deploy/apt/consumer.mjs verify
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: apt-evidence.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: apt-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apt-evidence.json
+          if-no-files-found: error
+          retention-days: 90
