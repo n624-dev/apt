@@ -18,13 +18,13 @@ If publication fails, keep Latest unchanged. Check the signed indexes, key and d
 
 ## Retention and recovery
 
-The last successful main Pages job records the deployed version and InRelease SHA-256 in its name, even if evidence subsequently fails. Keep the deployment and Actions history available. Only when the newest successful Pages deployment ID matches `predecessor.json` do we use its reviewed version and digest without Actions history. Initially this is deployment 8113223176 (1.7.2). The previous GitHub Latest at this transition is v1.7.8. Preparation and deployment check the consumer view against this record, with a three-minute history lookup during preparation and separate twelve-minute limits for retention, predeployment verification and evidence checks, including retries. If history or the matching signed repository is unavailable, stop and reconcile the deployment before retrying.
+The last successful main Pages job records the deployed version and InRelease SHA-256 in its name, even if evidence subsequently fails. Keep the deployment and Actions history available. Only when the newest successful Pages deployment ID, or a newer failed one confirmed active, matches `predecessor.json` do we use its reviewed version and digest without Actions history. Initially this is deployment 8113223176 (1.7.2). The previous GitHub Latest at this transition is v1.7.8. Preparation and deployment check the consumer view against this record, with a three-minute history lookup during preparation and separate twelve-minute limits for retention, predeployment verification and evidence checks, including retries. If history or the matching signed repository is unavailable, stop and reconcile the deployment before retrying.
 
 Normal publication retains the preceding signed pair. A retry reuses the distributed bytes of both versions. `sudo apt install n624-latex=X.Y.Z` selects one installation version. Configure persistent pinning separately. Use **recovery** only to restore an older Stable tag and remove higher versions from the index. Handle Latest and application recovery separately. Historical packages through v1.7.8 are for recovery only.
 
 ### Reconcile missing history
 
-Stop publication. List deployments newest first and inspect statuses, including newer failures. Confirm main and the latest success ID. If the deploy step never submitted the artifact, confirm the previous digest before retrying. If Pages accepted it or confirmation was lost, check the Pages deployment and job logs, wait through cache expiry and compare independent live views. The workflow checks both ordinary and cache-busted reads after failures. If acceptance or the active bytes remain unclear, stop and resolve the Pages status with the repository administrator. Never pin a failed deployment or substitute an older success.
+Stop publication. List deployments newest first and inspect statuses, including newer failures. Confirm main and the latest success ID. If the deploy step never submitted the artifact, confirm the previous digest before retrying. If Pages accepted it or confirmation was lost, check the Pages deployment and job logs, wait through cache expiry and compare independent live views. The workflow checks both ordinary and cache-busted reads after failures. If acceptance or the active bytes remain unclear, stop and resolve the Pages status with the repository administrator. Never substitute an older success. If these checks establish that a deployment recorded as failed is the active one, pin its ID with the steps below. Otherwise pin only the newest success.
 
 ```sh
 gh api --paginate 'repos/n624-dev/apt/deployments?environment=github-pages&per_page=100' --jq '.[] | [.id,.ref,.sha]'
@@ -47,7 +47,7 @@ echo "$DIGEST"
 for deb in "$PAIRS"/*.deb; do dpkg-deb -f "$deb" Package Version Architecture; sha256sum "$deb"; done
 ```
 
-The consumer verifies the InRelease signature and primary fingerprint, both signed indexes and APT downloads. Compare both architectures of the current and preceding versions (only current at bootstrap), hashes and deployment ID with independent records. If all agree, update only the ID, current version and InRelease SHA-256 in `predecessor.json` by reviewed pull request with those checks recorded. Recheck the latest success before merging and start a fresh run.
+The consumer verifies the InRelease signature and primary fingerprint, both signed indexes and APT downloads. Compare both architectures of every published version, hashes and deployment ID with independent records. Expect the current and preceding versions, or only the current version at bootstrap and after a confirmed recovery that left no older pair. If all agree, update only the ID, current version and InRelease SHA-256 in `predecessor.json` by reviewed pull request with those checks recorded. Recheck the latest success before merging and start a fresh run.
 
 ## Maintenance
 

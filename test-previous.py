@@ -63,6 +63,16 @@ class Publication(unittest.TestCase):
             self.assertRaisesRegex(SystemExit, "reconcile", previous.previous, DEADLINE)
         self.assertIn("&page=2", api.call_args_list[-2].args[0])
 
+    @patch("previous.api")
+    def test_reviewed_active_deployment_recorded_as_failed(self, api):
+        for digest, accepted in ((PIN["sha256"], True), ("b"*64, False)):
+            api.side_effect = [[{"id": PIN["deployment"], "ref": "main"}], [{"state": "failure"}]]
+            with patch("previous.live", return_value=digest):
+                if accepted:
+                    self.assertEqual(previous.previous(DEADLINE), (PIN["version"], PIN["sha256"]))
+                else:
+                    self.assertRaisesRegex(SystemExit, "reconcile", previous.previous, DEADLINE)
+
     @patch("previous.subprocess.run")
     def test_remaining_budget(self, curl):
         with patch("previous.time.monotonic", side_effect=[8, 10]):

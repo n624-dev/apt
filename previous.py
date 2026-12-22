@@ -49,15 +49,17 @@ def previous(deadline=None):
         if not statuses:
             raise ValueError("Missing Pages deployment status")
         status = statuses[0]
-        if status["state"] in ("failure", "error"):
-            failed = True
-            continue
-        if status["state"] == "success" and deployment["id"] == pin["deployment"]:
+        # Review can confirm that Pages served a deployment recorded as failed.
+        if status["state"] in ("success", "failure", "error") and deployment["id"] == pin["deployment"]:
             if (deployment["ref"] != "main" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", pin["version"])
                     or not re.fullmatch("[a-f0-9]{64}", pin["sha256"])):
                 raise ValueError("Check predecessor.json")
             version, digest = pin["version"], pin["sha256"]
+            failed = failed or status["state"] != "success"
             break
+        if status["state"] in ("failure", "error"):
+            failed = True
+            continue
         match = re.fullmatch(r"https://github.com/n624-dev/apt/actions/runs/(\d+)/job/(\d+)",
                              status["log_url"])
         if deployment["ref"] != "main" or not match:
