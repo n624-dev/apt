@@ -23,9 +23,14 @@ gpg --batch --no-tty --local-user "$key" --output "$suite/InRelease" --clearsign
 gpg --batch --no-tty --local-user "$key" --armor --output "$suite/Release.gpg" --detach-sign "$suite/Release"
 cleanup
 export GNUPGHOME="$work"
-gpgv --keyring "$work/public.gpg" --output "$work/verified" "$suite/InRelease"
+verify() {
+  gpgv --status-fd 1 --keyring "$work/public.gpg" "$@" |
+    awk -v key="$key" '$1=="[GNUPG:]" && $2=="VALIDSIG" {count++; primary=$NF}
+      END {exit !(count==1 && primary==key)}'
+}
+verify --output "$work/verified" "$suite/InRelease"
 cmp "$work/verified" "$suite/Release"
-gpgv --keyring "$work/public.gpg" "$suite/Release.gpg" "$suite/Release"
+verify "$suite/Release.gpg" "$suite/Release"
 {
   printf '%s\n' 'Types: deb' 'URIs: https://apt.n624.jp/latex-renderer' 'Suites: stable' \
     'Components: main' 'Architectures: amd64 arm64' 'Signed-By:'

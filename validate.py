@@ -81,15 +81,16 @@ def validate(root, target, previous, recovery):
     policy = (b"Origin: n624-dev\nLabel: n624-latex\nSuite: stable\nCodename: stable\n"
               b"Architectures: amd64 arm64\nComponents: main\nAcquire-By-Hash: yes\n")
     content = release.read_bytes()
-    date = re.match(rb"Date: ([A-Za-z0-9 ,:+-]{20,40})\n", content.removeprefix(policy))
-    require(date, "Release date")
-    # Exclude Release itself from apt-ftparchive's index hash list.
+    # Regenerate Date on this runner and compare every other byte.
     unsigned = release.rename(root / "unsigned")
     try:
-        require(content == policy + archive("-o", "APT::FTPArchive::Release::Date=" +
-                date[1].decode(), "release", ".", cwd=suite), "Release indexes")
+        generated = archive("release", ".", cwd=suite)
+        date, indexes = generated.split(b"\n", 1)
+        require(date.startswith(b"Date: ") and content.startswith(policy + b"Date: ") and
+                content[len(policy):].partition(b"\n")[2] == indexes, "Release indexes")
     finally:
         unsigned.rename(release)
+    release.write_bytes(policy + generated)
 
 
 if __name__ == "__main__":

@@ -31,7 +31,12 @@ mv ../Release "$suite"
 export PREVIOUS_VERSION=1.7.2 RELEASE_TAG=v1.7.2 RECOVERY=false
 validate() { python3 -I "$tools/validate.py" "$PWD"; }
 reject() { if validate 2>/dev/null; then echo "Accepted $1"; exit 1; fi; }
-validate
+for date in 'Thu, 31 Dec 2099 12:00:00 +0000' 'not a real calendar date'; do
+  sed -i "s/^Date:.*/Date: $date/" "$suite/Release"
+  validate
+  if grep -Fxq "Date: $date" "$suite/Release"; then exit 1; fi
+  grep -q '^Date: ' "$suite/Release"
+done
 RELEASE_TAG=v1.7.3 reject version
 PREVIOUS_VERSION=1.7.3 reject downgrade
 PREVIOUS_VERSION=1.7.3 RECOVERY=true validate

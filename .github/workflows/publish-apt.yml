@@ -210,7 +210,7 @@ jobs:
           digest-mismatch: error
       - name: Retain the preceding signed package pair
         env:
-          N624_APT_FINGERPRINT: ${{ vars.APT_SIGNING_FINGERPRINT }}
+          N624_APT_FINGERPRINT: ${{ vars.APT_PREDECESSOR_FINGERPRINT || vars.APT_SIGNING_FINGERPRINT }}
           RELEASE_TAG: ${{ needs.release.outputs.tag }}
           RECOVERY: ${{ inputs.recovery }}
           PREVIOUS_VERSION: ${{ steps.previous.outputs.version }}
