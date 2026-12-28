@@ -152,7 +152,9 @@ jobs:
           /usr/bin/n624-latex admin update status --help
           if [ "$MANAGED" = true ]; then
             status=0
-            usage=$(/usr/bin/n624-latex server --help 2>&1) || status=$?
+            # From v1.11.0, --help prints the setup guide. An unknown command
+            # still lists every subcommand and exits with 64.
+            usage=$(/usr/bin/n624-latex server unknown-command 2>&1) || status=$?
             test "$status" = 64
             grep -Fw update-preflight <<<"$usage"
             grep -Fw updater-bootstrap <<<"$usage"
